@@ -243,6 +243,45 @@ public final class PIFBuilder {
         return accessibleToolsPerPlugin
     }
 
+    /// [wincatalyst] False for a build-tool plugin ALL of whose tools are prebuilt binaries with no
+    /// variant for this host, after a warning naming the plugin, the target and the tools. Such a
+    /// plugin cannot do anything here: its `context.tool(named:)` throws "Tool 'x' is not supported
+    /// on the target platform" and planning stopped for the whole package, which made an unmodified
+    /// Mac package unbuildable over a LINTER (SwiftLintPlugin vends swiftlint for macOS and Linux
+    /// only; CodeEditTextView and the rest of CodeEdit apply it to every target -- win-catalyst
+    /// lesson #1296). A plugin that generates sources is skipped the same way; the compile errors
+    /// that follow then have this warning above them. A plugin with any buildable or supported tool
+    /// still runs, and fails as before if it asks for the unsupported one.
+    ///
+    /// This is a SYNCHRONOUS function applied as a filter on purpose. Written as a `continue` at
+    /// the top of the plugin loop in `makePIFBuilders` -- ahead of that loop's `try await
+    /// pluginModule.invoke` -- the same test made the release build of swift-build.exe crash on
+    /// Windows for EVERY package, with or without plugins (0xC0000005 in swift_Concurrency right
+    /// after the PIF is built: an async function returning to `swift_job_run` with a plain `ret`).
+    /// Measured 2026-11-20 with the 6.4.1 toolchain: the hunk in, crash; out, none (win-catalyst
+    /// lesson #1299).
+    private func pluginIsRunnable(
+        _ plugin: ResolvedModule,
+        for module: ResolvedModule,
+        tools: [String: PluginTool]?
+    ) -> Bool {
+        guard let tools, !tools.isEmpty else {
+            return true // no tools, or none recorded: the loop reports that itself
+        }
+        let unsupportedTools = tools.filter { $0.value.triples?.isEmpty == true }.keys.sorted()
+        guard unsupportedTools.count == tools.count else {
+            return true
+        }
+        let one = unsupportedTools.count == 1
+        self.observabilityScope.emit(
+            warning: "skipping build-tool plugin '\(plugin.name)' for target '\(module.name)': "
+                + "its tool\(one ? "" : "s") "
+                + unsupportedTools.map { "'\($0)'" }.joined(separator: ", ")
+                + " \(one ? "has" : "have") no prebuilt variant for this host"
+        )
+        return false
+    }
+
     /// Constructs all `PackagePIFBuilder` objects used by the `constructPIF` function.
     /// In particular, this is useful for unit testing the complex `PIFBuilder` class.
     func makePIFBuilders(
@@ -281,34 +320,18 @@ public final class PIFBuilder {
                 var buildCommands: [PackagePIFBuilder.CustomBuildCommand] = []
                 var prebuildCommands: [BuildToolPluginInvocationResult.PrebuildCommand] = []
 
-                for plugin in module.pluginDependencies(satisfying: buildParameters.buildEnvironment) {
+                // [wincatalyst] Plugins that cannot run on this host are filtered out BEFORE the loop
+                // (`pluginIsRunnable`, below), never skipped with a `continue` inside it: see that
+                // function for why.
+                let runnablePlugins = module.pluginDependencies(satisfying: buildParameters.buildEnvironment)
+                    .filter { self.pluginIsRunnable($0, for: module, tools: availablePluginTools[$0.id]) }
+                for plugin in runnablePlugins {
                     let pluginModule = plugin.underlying as! PluginModule
 
                     // Determine the tools to which this plugin has access, and create a name-to-path mapping from tool
                     // names to the corresponding paths. Built tools are assumed to be in the build tools directory.
                     guard let accessibleTools = availablePluginTools[plugin.id] else {
                         throw InternalError("No tools found for plugin \(plugin.name)")
-                    }
-
-                    // [wincatalyst] A build-tool plugin ALL of whose tools are prebuilt binaries with no
-                    // variant for this host cannot do anything here: its `context.tool(named:)` throws
-                    // "Tool 'x' is not supported on the target platform" and planning stopped for the
-                    // whole package. That made an unmodified Mac package unbuildable over a LINTER
-                    // (SwiftLintPlugin vends swiftlint for macOS and Linux only; CodeEditTextView and the
-                    // rest of CodeEdit apply it to every target -- win-catalyst lesson #1296). Such a
-                    // plugin is skipped with a warning. A plugin that generates sources is skipped the
-                    // same way; the compile errors that follow then have this warning above them.
-                    // A plugin with any buildable or supported tool still runs, and fails as before
-                    // if it asks for the unsupported one.
-                    let unsupportedTools = accessibleTools.filter { $0.value.triples?.isEmpty == true }.keys.sorted()
-                    if !accessibleTools.isEmpty, unsupportedTools.count == accessibleTools.count {
-                        observabilityScope.emit(
-                            warning: "skipping build-tool plugin '\(plugin.name)' for target '\(module.name)': "
-                                + "its tool\(unsupportedTools.count == 1 ? "" : "s") "
-                                + unsupportedTools.map { "'\($0)'" }.joined(separator: ", ")
-                                + " \(unsupportedTools.count == 1 ? "has" : "have") no prebuilt variant for this host"
-                        )
-                        continue
                     }
 
                     // Assign a plugin working directory based on the package, target, and plugin.
