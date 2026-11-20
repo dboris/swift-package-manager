@@ -290,6 +290,27 @@ public final class PIFBuilder {
                         throw InternalError("No tools found for plugin \(plugin.name)")
                     }
 
+                    // [wincatalyst] A build-tool plugin ALL of whose tools are prebuilt binaries with no
+                    // variant for this host cannot do anything here: its `context.tool(named:)` throws
+                    // "Tool 'x' is not supported on the target platform" and planning stopped for the
+                    // whole package. That made an unmodified Mac package unbuildable over a LINTER
+                    // (SwiftLintPlugin vends swiftlint for macOS and Linux only; CodeEditTextView and the
+                    // rest of CodeEdit apply it to every target -- win-catalyst lesson #1296). Such a
+                    // plugin is skipped with a warning. A plugin that generates sources is skipped the
+                    // same way; the compile errors that follow then have this warning above them.
+                    // A plugin with any buildable or supported tool still runs, and fails as before
+                    // if it asks for the unsupported one.
+                    let unsupportedTools = accessibleTools.filter { $0.value.triples?.isEmpty == true }.keys.sorted()
+                    if !accessibleTools.isEmpty, unsupportedTools.count == accessibleTools.count {
+                        observabilityScope.emit(
+                            warning: "skipping build-tool plugin '\(plugin.name)' for target '\(module.name)': "
+                                + "its tool\(unsupportedTools.count == 1 ? "" : "s") "
+                                + unsupportedTools.map { "'\($0)'" }.joined(separator: ", ")
+                                + " \(unsupportedTools.count == 1 ? "has" : "have") no prebuilt variant for this host"
+                        )
+                        continue
+                    }
+
                     // Assign a plugin working directory based on the package, target, and plugin.
                     let pluginOutputDir = outputDir.appending(
                         components: [
