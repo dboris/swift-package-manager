@@ -59,6 +59,48 @@ public struct PluginTool {
     }
 }
 
+extension ResolvedModule {
+    /// [wincatalyst] False for a build-tool plugin ALL of whose tools are prebuilt binaries with no
+    /// variant for this host, after a warning naming the plugin, the target and the tools. Such a
+    /// plugin cannot do anything here: its `context.tool(named:)` throws "Tool 'x' is not supported
+    /// on the target platform" and planning stopped for the whole package, which made an unmodified
+    /// Mac package unbuildable over a LINTER (SwiftLintPlugin vends swiftlint for macOS and Linux
+    /// only; CodeEditTextView and the rest of CodeEdit apply it to every target -- win-catalyst
+    /// lesson #1296). A plugin that generates sources is skipped the same way; the compile errors
+    /// that follow then have this warning above them. A plugin with any buildable or supported tool
+    /// still runs, and fails as before if it asks for the unsupported one.
+    ///
+    /// ONE test for both planners (Swift Build's PIFBuilder and the native BuildPlan, which is what
+    /// `--build-tests` uses on the WinCatalyst SDKs -- win-catalyst lesson #1303), and a
+    /// SYNCHRONOUS one applied as a `.filter` BEFORE each planner's plugin loop on purpose. Written
+    /// as a `continue` at the top of that loop -- ahead of its `try await pluginModule.invoke` --
+    /// the same test made the release build of swift-build.exe crash on Windows for EVERY package,
+    /// with or without plugins (0xC0000005 in swift_Concurrency right after the PIF is built: an
+    /// async function returning to `swift_job_run` with a plain `ret`). Measured 2026-11-20 with
+    /// the 6.4.1 toolchain: the hunk in, crash; out, none (win-catalyst lesson #1299).
+    public func isRunnableBuildToolPlugin(
+        for module: ResolvedModule,
+        tools: [String: PluginTool]?,
+        observabilityScope: ObservabilityScope
+    ) -> Bool {
+        guard let tools, !tools.isEmpty else {
+            return true // no tools, or none recorded: the loop reports that itself
+        }
+        let unsupportedTools = tools.filter { $0.value.triples?.isEmpty == true }.keys.sorted()
+        guard unsupportedTools.count == tools.count else {
+            return true
+        }
+        let one = unsupportedTools.count == 1
+        observabilityScope.emit(
+            warning: "skipping build-tool plugin '\(self.name)' for target '\(module.name)': "
+                + "its tool\(one ? "" : "s") "
+                + unsupportedTools.map { "'\($0)'" }.joined(separator: ", ")
+                + " \(one ? "has" : "have") no prebuilt variant for this host"
+        )
+        return false
+    }
+}
+
 extension PluginModule {
     public func invoke(
         action: PluginAction,

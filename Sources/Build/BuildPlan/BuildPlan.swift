@@ -760,7 +760,11 @@ extension BuildPlan {
         // Apply each build tool plugin used by the target in order,
         // creating a list of results (one for each plugin usage).
         var buildToolPluginResults: [BuildToolPluginInvocationResult] = []
-        for plugin in module.pluginDependencies(satisfying: buildParameters.buildEnvironment) {
+        // [wincatalyst] The same filter as the Swift Build planner's (PIFBuilder), before the
+        // loop and never as a `continue` inside it: `ResolvedModule.isRunnableBuildToolPlugin`.
+        let runnablePlugins = module.pluginDependencies(satisfying: buildParameters.buildEnvironment)
+            .filter { $0.isRunnableBuildToolPlugin(for: module, tools: tools[$0.id], observabilityScope: observabilityScope) }
+        for plugin in runnablePlugins {
             let pluginModule = plugin.underlying as! PluginModule
 
             // Determine the tools to which this plugin has access, and create a name-to-path mapping from tool
