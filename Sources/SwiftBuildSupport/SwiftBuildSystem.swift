@@ -241,7 +241,11 @@ public final class SwiftBuildSystem: SPMBuildCore.BuildSystem {
     private let logLevel: Basics.Diagnostic.Severity
     private var packageGraph: AsyncThrowingValueMemoizer<ModulesGraph> = .init()
     private var pifBuilder: AsyncThrowingValueMemoizer<PIFBuilder> = .init()
-    private let buildProductsDirectorySuffixCache = AsyncCache<String, String>()
+    private struct BuildTargetDirectoryInfo: Sendable {
+        let suffix: String
+        let platformName: String
+    }
+    private let buildProductsDirectorySuffixCache = AsyncCache<String, BuildTargetDirectoryInfo>()
     private let fileSystem: FileSystem
     private let observabilityScope: ObservabilityScope
 
@@ -308,21 +312,47 @@ public final class SwiftBuildSystem: SPMBuildCore.BuildSystem {
     public var hasIntegratedAPIDigesterSupport: Bool { true }
 
     public func buildProductsPath(for parameters: BuildParameters) async throws -> Basics.AbsolutePath {
-        let suffix = try await buildProductsDirectorySuffixCache.value(forKey: parameters.triple.tripleString) {
-            try await withService(connectionMode: .inProcessStatic(swiftbuildServiceEntryPoint)) { service in
-                var suffix: String?
-                try await withSession(service: service, name: "swiftpm-build-products-path", toolchain: parameters.toolchain, packageManagerResourcesDirectory: self.packageManagerResourcesDirectory) { session, _ in
-                    let info = try await session.buildTargetInfo(triple: parameters.triple.tripleString)
-                    suffix = info.buildProductsDirectorySuffix
-                }
-                guard let suffix else {
-                    throw StringError("Failed to query build system for build products path suffix")
-                }
-                return suffix
-            }
-        }
+        let suffix = try await buildTargetDirectoryInfo(for: parameters).suffix
         let configDir = parameters.configuration.dirname.capitalized + suffix
         return parameters.dataPath.appending(components: "Products", configDir)
+    }
+
+    private func buildTargetDirectoryInfo(for parameters: BuildParameters) async throws -> BuildTargetDirectoryInfo {
+        try await buildProductsDirectorySuffixCache.value(forKey: parameters.triple.tripleString) {
+            try await withService(connectionMode: .inProcessStatic(swiftbuildServiceEntryPoint)) { service in
+                var result: BuildTargetDirectoryInfo?
+                try await withSession(service: service, name: "swiftpm-build-products-path", toolchain: parameters.toolchain, packageManagerResourcesDirectory: self.packageManagerResourcesDirectory) { session, _ in
+                    let info = try await session.buildTargetInfo(triple: parameters.triple.tripleString)
+                    result = BuildTargetDirectoryInfo(suffix: info.buildProductsDirectorySuffix, platformName: info.platformName)
+                }
+                guard let result else {
+                    throw StringError("Failed to query build system for build products path suffix")
+                }
+                return result
+            }
+        }
+    }
+
+    /// [wincatalyst] The products directory a host tool (a build-tool plugin's executable, a macro) is built into.
+    ///
+    /// In a build whose run destination is a Swift SDK for the host's OWN platform, Swift Build builds a host tool
+    /// against the platform's own SDK and gives it a products directory of its own: `EFFECTIVE_PLATFORM_NAME` gains
+    /// `-host` (the swift-build fork's host-tools change, Settings.swift; win-catalyst lesson #1017), so the tool is
+    /// in `Debug-windows-x86_64-host`, not `Debug-windows-x86_64`. `buildTargetInfo(triple:)` answers from the triple
+    /// alone and knows nothing of the run destination, so `buildProductsPath(for: hostBuildParameters)` names the
+    /// DESTINATION's directory there, and `context.tool(named:)` handed a plugin a path that is never built (win-catalyst
+    /// lesson #1447). The condition mirrors Swift Build's: a Swift SDK destination, of the host's platform.
+    private func hostToolsProductsPath() async throws -> Basics.AbsolutePath {
+        let path = try await self.buildProductsPath(for: self.hostBuildParameters)
+        guard self.buildParameters.toolchain.swiftSDK.swiftSDKManifest != nil else {
+            return path
+        }
+        let hostPlatform = try await buildTargetDirectoryInfo(for: self.hostBuildParameters).platformName
+        let destinationPlatform = try await buildTargetDirectoryInfo(for: self.buildParameters).platformName
+        guard hostPlatform == destinationPlatform else {
+            return path
+        }
+        return path.parentDirectory.appending(component: path.basename + "-host")
     }
 
     public var enableTaskBacktraces: Bool {
@@ -1405,7 +1435,7 @@ public final class SwiftBuildSystem: SPMBuildCore.BuildSystem {
                     addLocalRpaths: self.buildParameters.linkingParameters.shouldDisableLocalRpath ? .never : .always,
                     materializeStaticArchiveProductsForRootPackages: materializeStaticArchiveProductsForRootPackages,
                     createDynamicVariantsForLibraryProducts: false,
-                    hostBuildProductsPath: try await self.buildProductsPath(for: self.hostBuildParameters)
+                    hostBuildProductsPath: try await self.hostToolsProductsPath()
                 ),
                 fileSystem: self.fileSystem,
                 observabilityScope: self.observabilityScope,
